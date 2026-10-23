@@ -25,21 +25,29 @@ async function harness() {
   const handlers = new Map<string, Function>();
   const agents = new Map<string, any>();
   let tool: any;
+  let commandHandler: any;
+  const notices: string[] = [];
   let nextPane = 0;
   let promptFailure: string | undefined;
   let startupGate: Promise<void> | undefined;
+  const commands: string[][] = [];
+  let closeFailure = false;
+  let closeGate: Promise<void> | undefined;
+  let paneCount = 1;
   let getFailure = false;
   let getHook: (() => Promise<void>) | undefined;
   const oldEnv = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, HERDR_WORKSPACE_ID: process.env.HERDR_WORKSPACE_ID };
   Object.assign(process.env, { HERDR_ENV: "1", HERDR_PANE_ID: "parent", HERDR_WORKSPACE_ID: "workspace" });
-  const ctx: any = { cwd: root, ui: { setStatus() {}, confirm: async () => true },
+  const ctx: any = { cwd: root, ui: { setStatus() {}, confirm: async () => true, notify: (text: string) => notices.push(text) },
     sessionManager: { getSessionId: () => "parent", getEntries: () => entries, getBranch: () => entries } };
   const pi: any = {
     on: (name: string, handler: Function) => handlers.set(name, handler),
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data: structuredClone(data) }),
     sendMessage: (message: unknown, options: unknown) => messages.push({ message, options }),
-    registerTool: (definition: unknown) => { tool = definition; }, registerCommand() {},
+    registerTool: (definition: unknown) => { tool = definition; },
+    registerCommand: (_name: string, definition: any) => { commandHandler = definition.handler; },
     exec: async (_command: string, args: string[]) => {
+      commands.push(args);
       let result: any = {};
       const command = args.slice(0, 2).join(" ");
       if (command === "agent list") result = { agents: [...agents.values()] };
@@ -70,9 +78,13 @@ async function harness() {
         if (promptFailure) return { code: 1, stdout: JSON.stringify({ error: { code: promptFailure, message: "prompt failed" } }), stderr: "" };
         agents.get(args[2]!)!.agent_status = "working";
       } else if (command === "pane read") return { code: 0, stdout: "approval", stderr: "" };
-      else if (command === "tab get") result = { tab: { pane_count: 1 } };
-      else if (command === "tab close") {
-        for (const [name, agent] of agents) if (`tab-${agent.pane_id.split("-")[1]}` === args[2]) agents.delete(name);
+      else if (command === "tab get") result = { tab: { pane_count: paneCount } };
+      else if (command === "tab close" || command === "pane close") {
+        await closeGate;
+        if (closeFailure) return { code: 1, stdout: JSON.stringify({ error: { code: "timeout", message: "close failed" } }), stderr: "" };
+        for (const [name, agent] of agents) {
+          if ((command === "pane close" ? agent.pane_id : `tab-${agent.pane_id.split("-")[1]}`) === args[2]) agents.delete(name);
+        }
       }
       return { code: 0, stdout: JSON.stringify({ result }), stderr: "" };
     },
@@ -87,7 +99,11 @@ async function harness() {
     await writeFile(agents.get(name)!.agent_session.value, JSON.stringify({ type: "custom", customType: "zentui-turn-summary", data: {} }) + "\n");
     agents.get(name)!.agent_status = "idle";
   };
-  return { call, finish, entries, messages, handlers, agents, ctx, ownership,
+  return { call, finish, entries, messages, handlers, agents, ctx, ownership, commands, notices,
+    command: (args: string) => commandHandler(args, ctx),
+    failClose: () => { closeFailure = true; },
+    pauseClose: (gate: Promise<void>) => { closeGate = gate; },
+    splitTab: () => { paneCount = 2; },
     failNextGet: () => { getFailure = true; },
     onNextGet: (hook: () => Promise<void>) => { getHook = hook; },
     pauseStartup: (gate: Promise<void>) => { startupGate = gate; },
@@ -107,6 +123,142 @@ async function waitFor(predicate: () => boolean) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+test("collect closes the member and leaves its result readable by task id", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task_id: "audit", task: "audit" });
+    await h.finish("api");
+    const collected = await h.call({ action: "collect", member: "api" });
+    assert.equal(collected.details.collected, true);
+    assert.equal(collected.details.closed, true);
+    assert.equal(h.agents.has("api"), false);
+    assert.equal(await h.ownership.get("api"), undefined);
+    const result = await h.call({ action: "result", task_id: "audit", section: "Result" });
+    assert.match(result.content[0].text, /api verified/);
+    await h.call({ action: "open", member: "api", task: "new task" });
+  } finally { await h.cleanup(); }
+});
+
+test("retain keeps the member available for another task", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    await h.finish("api");
+    const collected = await h.call({ action: "collect", member: "api", retain: true });
+    assert.equal(collected.details.closed, false);
+    assert.equal(h.agents.has("api"), true);
+    await h.call({ action: "ask", member: "api", task_id: "follow-up", task: "check" });
+    assert.equal((await h.ownership.get("api"))!.member && ((await h.ownership.get("api"))!.member as any).pending.taskId, "follow-up");
+  } finally { await h.cleanup(); }
+});
+
+test("cleanup failure preserves collection and permits explicit close", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    await h.finish("api");
+    h.failClose();
+    const collected = await h.call({ action: "collect", member: "api" });
+    assert.equal(collected.details.collected, true);
+    assert.equal(collected.details.closed, false);
+    assert.match(collected.details.cleanupError, /close failed/);
+    assert.equal(((await h.ownership.get("api"))!.member as any).pending, undefined);
+    assert.match(collected.content[0].text, /action "close"/);
+    assert.match((await h.call({ action: "result", task_id: "api", section: "Result" })).content[0].text, /api verified/);
+  } finally { await h.cleanup(); }
+});
+
+test("collection blocks a new dispatch until pane closure finishes", async () => {
+  const h = await harness();
+  let resume!: () => void;
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    await h.finish("api");
+    h.pauseClose(new Promise<void>((resolve) => { resume = resolve; }));
+    const collection = h.call({ action: "collect", member: "api" });
+    await waitFor(() => h.commands.some((args) => args[0] === "tab" && args[1] === "close"));
+    await assert.rejects(h.call({ action: "ask", member: "api", task: "next" }), /in progress/);
+    resume();
+    assert.equal((await collection).details.closed, true);
+  } finally { resume?.(); await h.cleanup(); }
+});
+
+test("inline collection closes the pane only after the settled window", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "one line", inline: true });
+    const agent = h.agents.get("api")!;
+    await writeFile(agent.agent_session.value, JSON.stringify({ type: "message", message: {
+      role: "assistant", content: [{ type: "text", text: "DONE - verified" }], stopReason: "stop",
+    } }) + "\n" + JSON.stringify({ type: "custom", customType: "zentui-turn-summary", data: {} }) + "\n");
+    agent.agent_status = "idle";
+    assert.equal((await h.call({ action: "collect", member: "api" })).details.pending, true);
+    await waitFor(() => h.messages.some((item) => item.message.details?.state === "done"));
+    const collected = await h.call({ action: "collect", member: "api" });
+    assert.equal(collected.details.closed, true);
+    assert.equal(collected.details.final, "DONE - verified");
+  } finally { await h.cleanup(); }
+});
+
+test("failed explicit close restores completion notifications", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    h.failClose();
+    await assert.rejects(h.call({ action: "close", member: "api" }), /close failed/);
+    await h.finish("api");
+    await waitFor(() => h.messages.some((item) => item.message.details?.state === "done"));
+    assert.equal(h.agents.has("api"), true);
+  } finally { await h.cleanup(); }
+});
+
+test("command close cannot bypass an active collection", async () => {
+  const h = await harness();
+  let resume!: () => void;
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    await h.finish("api");
+    h.pauseClose(new Promise<void>((resolve) => { resume = resolve; }));
+    const collection = h.call({ action: "collect", member: "api" });
+    await waitFor(() => h.commands.some((args) => args[0] === "tab" && args[1] === "close"));
+    await h.command("close");
+    assert.ok(h.notices.some((text) => /in progress/.test(text)));
+    assert.ok(h.notices.some((text) => /remain open/.test(text)));
+    assert.equal(h.commands.filter((args) => args[0] === "tab" && args[1] === "close").length, 1);
+    resume();
+    assert.equal((await collection).details.closed, true);
+  } finally { resume?.(); await h.cleanup(); }
+});
+
+test("pending and blocked tasks keep their panes", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    assert.equal((await h.call({ action: "collect", member: "api" })).details.pending, true);
+    h.agents.get("api")!.agent_status = "blocked";
+    assert.equal((await h.call({ action: "collect", member: "api" })).details.blocked, true);
+    assert.equal(h.commands.some((args) => args[1] === "close"), false);
+  } finally { await h.cleanup(); }
+});
+
+test("auto-close preserves worktrees and other panes", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit" });
+    const record = (await h.ownership.get("api"))!;
+    const member = { ...(record.member as any), worktree: { path: join(h.ctx.cwd, "worktree"), branch: "crew/api", workspaceId: "worktree-workspace" } };
+    await h.ownership.saveMember(record, member);
+    h.entries.push({ type: "custom", customType: "herdr-crew", data: member });
+    await h.handlers.get("session_start")!({}, h.ctx);
+    h.splitTab();
+    await h.finish("api");
+    assert.equal((await h.call({ action: "collect", member: "api" })).details.closed, true);
+    assert.ok(h.commands.some((args) => args[0] === "pane" && args[1] === "close"));
+    assert.equal(h.commands.some((args) => args[0] === "worktree" && args[1] === "remove"), false);
+    assert.equal(h.commands.some((args) => args[0] === "tab" && args[1] === "close"), false);
+  } finally { await h.cleanup(); }
+});
 
 test("real extension routes grouped completion once and preserves ordinary notifications", async () => {
   const h = await harness();

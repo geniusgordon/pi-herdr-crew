@@ -102,6 +102,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
   const registry = new MemberRegistry();
   const ownership = new OwnershipStore(ownershipRoot);
   const watchers = new Map<string, AbortController>();
+  const supervisors = new Map<string, Promise<void>>();
   const ownershipWrites = new Map<string, Promise<void>>();
   const dispatches = new Map<string, Promise<unknown>>();
   let ownerSessionId = "";
@@ -265,9 +266,13 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
   async function cancelBatch(id: string): Promise<ToolResult> {
     const batch = batches.get(id, ownerSessionId);
     if (batch.submitted) return ok(`Batch ${id} already settled; its submitted notification cannot be cancelled.`, { batchId: id });
+    const members = registry.openMembers().filter((member) => member.pending?.batchId === id);
+    if (members.some((member) => dispatches.has(member.name))) {
+      throw new Error(`Batch ${id} has a member operation in progress. Cancel it after that operation finishes.`);
+    }
     batches.cancel(id, ownerSessionId);
-    for (const member of registry.openMembers()) {
-      if (member.pending?.batchId !== id) continue;
+    for (const member of members) {
+      if (!member.pending) continue;
       watchers.get(member.name)?.abort();
       watchers.delete(member.name);
       await persistDurably({ ...member, pending: { ...member.pending, batchId: undefined, notifiedState: undefined } });
@@ -840,7 +845,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
 
   /** Return a settled member result without waiting. */
   async function collectMember(
-    params: { member: string },
+    params: { member: string; retain?: boolean; epoch: number },
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<ToolResult> {
@@ -922,49 +927,87 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         );
       }
 
-      const identity = ownershipIdentity(member) as OwnershipIdentity;
-      await ownership.runIfCurrent(identity, () => recordCollectedCompletion(member, pending));
-      persist(finalizeCollectedTask(member, true));
-      refreshStatus(ctx);
-
       const files = await listTaskFiles(ctx.cwd, taskId);
       const extras = files.filter((file) => !/^(brief|result)(-\d+)?\.md$/.test(file.name));
 
       const display = await readMarkdownDisplay(paths.result, ctx.cwd, "result");
-      return ok(
+      return finishCollection(member, pending, params, ctx, ok(
         [
           transcript.final?.trim() || "(the member sent no summary line)",
           "",
           `Result: ${info.relative} (${info.bytes} bytes, ${info.lines} lines)`,
           info.headings.length ? `Sections:\n${info.headings.map((h) => `  ${h}`).join("\n")}` : "",
           extras.length ? `Also in ${paths.dirRelative}/: ${extras.map((f) => `${f.name} (${f.bytes}B)`).join(", ")}` : "",
-          `Read one section with action "result" and a section name, or read the file directly.`,
+          `Read one section with action "result", task_id "${taskId}", and a section name, or read the file directly.`,
           "",
           `--- ${meta}`,
         ]
           .filter((line) => line !== "")
           .join("\n"),
         { member: member.name, state, task: taskId, result: info, display },
-      );
+      ), signal);
     }
 
-    const identity = ownershipIdentity(member) as OwnershipIdentity;
-    await ownership.runIfCurrent(identity, () => recordCollectedCompletion(member, pending));
-    persist(finalizeCollectedTask(member, true));
-    refreshStatus(ctx);
-
     if (!transcript.final) {
-      return ok(
+      return finishCollection(member, pending, { ...params, retain: true }, ctx, ok(
         [
           `Member ${member.name} produced no assistant text (state: ${state}).`,
           transcript.toolNames.length ? `Tools called: ${transcript.toolNames.join(", ")}` : "No tools were called.",
           `Next: call crew with action "trace".`,
         ].join("\n"),
-        { member: member.name, state },
-      );
+        { member: member.name, state, task: taskId },
+      ), signal);
     }
 
-    return ok(`${transcript.final}\n\n--- ${meta}`, { member: member.name, state, final: transcript.final });
+    return finishCollection(member, pending, params, ctx,
+      ok(`${transcript.final}\n\n--- ${meta}`, { member: member.name, state, task: taskId, final: transcript.final }), signal);
+  }
+
+  async function finishCollection(
+    member: Member, pending: Pending, params: { retain?: boolean; epoch: number },
+    ctx: ExtensionContext, result: ToolResult, signal?: AbortSignal,
+  ): Promise<ToolResult> {
+    watchers.get(member.name)?.abort();
+    await supervisors.get(member.name);
+    await flushOwnership(member.name);
+    const assertCurrentTask = () => {
+      if (params.epoch !== lifecycleEpoch || !isSamePending(registry.get(member.name).pending, pending)) {
+        throw new Error(`Member ${member.name} changed during collection. Refresh the crew status.`);
+      }
+    };
+    assertCurrentTask();
+    const identity = ownershipIdentity(member) as OwnershipIdentity;
+    const finalized = await ownership.runAndSave(identity, () => {
+      assertCurrentTask();
+      const current = registry.get(member.name);
+      const finalized = finalizeCollectedTask(current, true);
+      recordCollectedCompletion(current, current.pending!);
+      return { member: finalized, result: finalized };
+    });
+    registry.put(finalized);
+    pi.appendEntry(CREW_ENTRY, finalized);
+    let closed = false;
+    let cleanupError: string | undefined;
+    if (params.retain !== true) {
+      try {
+        await ownership.runAndRelease(identity, async () => {
+          if (params.epoch !== lifecycleEpoch) throw new Error("The active branch changed before pane closure.");
+          await closePane(finalized, signal);
+        });
+        markMemberClosed(finalized, ctx);
+        closed = true;
+      } catch (error) {
+        cleanupError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    refreshStatus(ctx);
+    const note = cleanupError
+      ? `Result collected, but pane closure failed: ${cleanupError}. Use action "close" with member "${member.name}" for cleanup.`
+      : closed
+        ? `Member ${member.name} closed.${member.worktree ? ` Worktree preserved at ${member.worktree.path}; remove it explicitly after the code is safe.` : ""}`
+        : `Member ${member.name} retained for reuse or inspection.`;
+    return ok(`${result.content.map((item) => item.text).join("\n")}\n${note}`,
+      { ...result.details as object, collected: true, closed, ...(cleanupError ? { cleanupError } : {}) });
   }
 
   /**
@@ -1001,7 +1044,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       );
     }
     // Cache only the member's own current task, or a foreign read poisons it.
-    if (member && taskId === (member.task ?? member.name) && path !== member.lastResult) {
+    if (member && !dispatches.has(member.name) && taskId === (member.task ?? member.name) && path !== member.lastResult) {
       persist({ ...member, lastResult: path });
     }
 
@@ -1118,9 +1161,13 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     const controller = new AbortController();
     const epoch = lifecycleEpoch;
     watchers.set(memberName, controller);
-    void supervisePending(memberName, controller.signal, epoch)
+    const supervisor = supervisePending(memberName, controller.signal, epoch)
       .catch((error) => console.error(`Crew watcher failed for ${memberName}:`, error))
-      .finally(() => releaseWatcher(watchers, memberName, controller));
+      .finally(() => {
+        releaseWatcher(watchers, memberName, controller);
+        if (supervisors.get(memberName) === supervisor) supervisors.delete(memberName);
+      });
+    supervisors.set(memberName, supervisor);
   }
 
   /** Notify the parent once when a detached task finishes or needs attention. */
@@ -1390,12 +1437,33 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     return ok([`Sent ${keys.join(" ")} to ${member.name}. State: ${await memberState(member)}.`, "", await tailPane(member.paneId, 20)].join("\n"));
   }
 
+  async function closePane(member: Member, signal?: AbortSignal): Promise<string> {
+    if ((await memberState(member)) === "gone") return "Its pane was already gone.";
+    if (await ownsWholeTab(member, signal)) {
+      await herdr(exec, ["tab", "close", member.tabId!], { signal, timeoutMs: 30_000 });
+      return `Closed tab ${member.tabId}.`;
+    }
+    await herdr(exec, ["pane", "close", member.paneId], { signal, timeoutMs: 30_000 });
+    return `Closed pane ${member.paneId}.`;
+  }
+
+  function markMemberClosed(member: Member, ctx: ExtensionContext): void {
+    registry.markClosed(member.name);
+    watchers.get(member.name)?.abort();
+    watchers.delete(member.name);
+    pi.appendEntry(CREW_ENTRY, { ...member, closed: true, pending: undefined });
+    refreshStatus(ctx);
+  }
+
   async function closeMember(
     params: { member: string; force?: boolean },
     ctx: ExtensionContext,
     signal?: AbortSignal,
   ): Promise<ToolResult> {
     const member = await resolveMember(params.member, signal);
+    watchers.get(member.name)?.abort();
+    await supervisors.get(member.name);
+    await flushOwnership(member.name);
     const notes: string[] = [];
 
     const identity = ownershipIdentity(member) as OwnershipIdentity;
@@ -1408,15 +1476,11 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         await herdr(exec, args, { signal, timeoutMs: 60_000 });
         notes.push(`Removed the worktree at ${member.worktree.path}.`);
         notes.push(`Branch ${member.worktree.branch} still exists. Herdr does not delete it.`);
-      } else if (await ownsWholeTab(member, signal)) {
-        const tabId = member.tabId as string;
-        await herdr(exec, ["tab", "close", tabId], { signal, timeoutMs: 30_000 });
-        notes.push(`Closed tab ${tabId}.`);
       } else {
-        await herdr(exec, ["pane", "close", member.paneId], { signal, timeoutMs: 30_000 });
-        notes.push(`Closed pane ${member.paneId}.`);
+        notes.push(await closePane(member, signal));
       }
-    }).catch((error) => {
+    }).catch(async (error) => {
+      if (member.pending && await ownership.isCurrent(identity)) watchPending(member.name);
       if (error instanceof HerdrError && error.code === "dirty_worktree_requires_force") {
         throw new Error(`Member ${member.name} has uncommitted work. Commit it, or close with force true.`);
       }
@@ -1426,11 +1490,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     const wasGone = notes[0] === "__gone__";
     if (wasGone) notes.shift();
     if (member.pending?.batchId) batches.observe(member.pending.batchId, taskBinding(member, member.pending), "closed");
-    registry.markClosed(member.name);
-    watchers.get(member.name)?.abort();
-    watchers.delete(member.name);
-    pi.appendEntry(CREW_ENTRY, { ...member, closed: true, pending: undefined });
-    refreshStatus(ctx);
+    markMemberClosed(member, ctx);
 
     if (wasGone) notes.push("Its pane was already gone.");
     if (member.sessionPath) notes.push(`Transcript stays readable at ${member.sessionPath}.`);
@@ -1452,7 +1512,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       "  roles  - list role presets available to open\n" +
       "  ask     - write a brief and dispatch a task to an open member\n" +
       "  adopt   - explicitly transfer a live member to this Pi session\n" +
-      "  collect - return a settled task summary and result shape without waiting\n" +
+      "  collect - return a settled result and close its pane; retain true keeps it open\n" +
       "  result  - list the result file sections, or return one named section\n" +
       "  status - one line per member with live Herdr state: idle, working, blocked, done\n" +
       "  trace  - the member's tool calls and messages in order, for a member that answered badly\n" +
@@ -1479,7 +1539,8 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       "Use crew with inline true only for a one-line answer, where a result file costs more than it saves.",
       "Trust only idle and done from crew action status; unknown does not prove that a member finished.",
       "Use crew with action trace, not the terminal, when a member answers badly.",
-      "Close a retained member after you collect and inspect its final result. Keep it open only for reuse, correction, or user takeover.",
+      "Collect closes the pane by default, but preserves worktrees. Use retain true for reuse, correction, or user takeover; close retained members explicitly.",
+      "After collection closes a member, read result sections with task_id, not member. Remove preserved worktrees explicitly after the code is safe.",
     ],
     parameters: Type.Object({
       action: StringEnum(["open", "roles", "adopt", "ask", "collect", "result", "status", "trace", "keys", "close", "batch", "batch_cancel"] as const, {
@@ -1567,6 +1628,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         Type.Array(Type.String(), { description: 'For keys: logical keys in order, for example ["esc"] or ["ctrl+c"].' }),
       ),
       lines: Type.Optional(Type.Number({ description: "For trace: maximum lines to return. Defaults to 40." })),
+      retain: Type.Optional(Type.Boolean({ description: "For collect: keep the member open for reuse, correction, or user takeover. Defaults to false. Automatic closure preserves worktrees." })),
       force: Type.Optional(Type.Boolean({ description: "For close: discard uncommitted work in a worktree member." })),
     }),
 
@@ -1609,7 +1671,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         case "ask":
           return dispatchMember(name, params.batch_id, params.task, (epoch) => askMember({ ...params, member: name, epoch }, ctx, signal, onUpdate));
         case "collect":
-          return collectMember({ member: name }, ctx, signal);
+          return dispatchMember(name, undefined, undefined, (epoch) => collectMember({ member: name, retain: params.retain, epoch }, ctx, signal));
         case "result":
           return readResult(
             { member: params.member, section: params.section, max_bytes: params.max_bytes, task_id: params.task_id },
@@ -1624,7 +1686,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         case "keys":
           return keysMember({ member: name, keys: params.keys }, signal);
         case "close":
-          return closeMember({ member: name, force: params.force }, ctx, signal);
+          return dispatchMember(name, undefined, undefined, () => closeMember({ member: name, force: params.force }, ctx, signal));
         default:
           throw new Error(`Unknown action "${params.action}".`);
       }
@@ -1638,6 +1700,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       if (args?.batch_id) content += " " + theme.fg("dim", `[batch ${String(args.batch_id)}]`);
       if (args?.expected_members) content += " " + theme.fg("muted", args.expected_members.join(" "));
       if (args?.role) content += " " + theme.fg("accent", `(${String(args.role)})`);
+      if (args?.retain) content += " " + theme.fg("dim", "[retain]");
       if (args?.worktree) content += " " + theme.fg("dim", "[worktree]");
       if (args?.task) {
         const task = String(args.task);
@@ -1709,12 +1772,14 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         }
         const confirmed = await ctx.ui.confirm("Close members", `Close ${open.length} member(s)?`);
         if (!confirmed) return;
+        let failed = 0;
         for (const member of open) {
-          await closeMember({ member: member.name }, ctx).catch((error: Error) =>
-            ctx.ui.notify(`${member.name}: ${error.message}`, "error"),
-          );
+          await dispatchMember(member.name, undefined, undefined, () => closeMember({ member: member.name }, ctx)).catch((error: Error) => {
+            failed += 1;
+            ctx.ui.notify(`${member.name}: ${error.message}`, "error");
+          });
         }
-        ctx.ui.notify("Members closed.", "info");
+        ctx.ui.notify(failed ? `${failed} member(s) remain open. Inspect the errors.` : "Members closed.", failed ? "warning" : "info");
         return;
       }
 

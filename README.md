@@ -104,7 +104,7 @@ One tool, twelve actions.
 | `roles` | List role presets available to `open` |
 | `adopt` | Transfer a live member to this Pi session after confirmation |
 | `ask` | Write a brief and dispatch a task to an open member |
-| `collect` | Return a settled task summary and result shape without waiting |
+| `collect` | Return a settled result and close its pane; `retain=true` keeps it open |
 | `result` | List the result sections, or return one named section |
 | `status` | One line per member with live Herdr state |
 | `trace` | Show the member's tool calls and messages |
@@ -113,21 +113,25 @@ One tool, twelve actions.
 
 ### One-task member
 
-Dispatch one task, wait for the notification, then collect and close:
+Dispatch one task, wait for the notification, then collect:
 
 ```
 crew action=open    member=review-api task_id="error-audit" task="Read src/index.ts and audit every unhandled error path."
 crew action=collect member=review-api
 crew action=result  task_id="error-audit" section="No timeout"
-crew action=close   member=review-api
 ```
 
 `open` and `ask` return after dispatch. A session-scoped supervisor watches the
 child transcript. It sends a small follow-up message when the task finishes,
 blocks, or loses its pane. The message wakes an idle main agent.
 
-`collect` never waits. Call it after the completion notification. It validates
-the result, returns its bounded shape, and clears the pending task.
+`collect` never waits. Call it after the completion notification. It prepares
+and validates the result, clears the pending task, and closes the pane by default.
+Use `retain=true` to keep the member open. Read results after closure with
+`task_id`, not `member`. Automatic closure preserves worktrees and branches.
+If pane closure fails, collection still succeeds and reports the cleanup error.
+Pending, blocked, and missing-result tasks keep their panes. An inline task with
+no assistant text stays open for trace inspection.
 
 ### Parallel research, one answer
 
@@ -181,15 +185,15 @@ Use the explicit actions when one member must receive more than one task:
 
 ```
 crew action=open    member=review-api task_id="error-audit" task="Read src/index.ts and audit every unhandled error path."
-crew action=collect member=review-api
+crew action=collect member=review-api retain=true
 crew action=result  member=review-api section="No timeout"
 crew action=ask     member=review-api task_id="follow-up" task="Check the proposed correction."
 crew action=collect member=review-api
-crew action=close   member=review-api
 ```
 
-Close a member after the final result. Keep it open only for reuse, correction,
-or user takeover. Collect each task before you dispatch the next task.
+Retain a member only for reuse, correction, or user takeover. Collect each task
+before the next dispatch. The final collection closes its pane unless retained.
+Use `close` for explicit cleanup of a retained member.
 
 ### Role presets
 
@@ -233,9 +237,9 @@ agents, but the reviewer role keeps a read-only `read,grep,find,ls` allowlist.
 
 ### Read-only member
 ```
-crew action=open   member=review-api task_id="error-audit" task="Read src/index.ts and audit every unhandled error path."
-crew action=result member=review-api section="No timeout"
-crew action=close  member=review-api
+crew action=open    member=review-api task_id="error-audit" task="Read src/index.ts and audit every unhandled error path."
+crew action=collect member=review-api
+crew action=result  task_id="error-audit" section="No timeout"
 ```
 
 `open` accepts every `ask` field: `task`, `task_id`, `context`, and `inline`.
@@ -300,8 +304,10 @@ One directory tolerates one writer. Two writers in one directory destroy each
 other's edits. Give each writing member its own worktree:
 
 ```
-crew action=open  member=fix-auth worktree=true task="..."
-crew action=close member=fix-auth
+crew action=open    member=fix-auth worktree=true task="..."
+crew action=collect member=fix-auth retain=true
+# Commit or copy the code before explicit worktree removal.
+crew action=close   member=fix-auth
 ```
 
 `worktree=true` runs `herdr worktree create`, which adds a real git worktree and
@@ -317,9 +323,13 @@ open workspace has no such id, so the extension falls back to `--cwd`.
 A worktree member runs in the worktree, so its `.pi/crew` directory lives there
 too, not in the source checkout.
 
-`close` refuses a dirty worktree and keeps the member open, so uncommitted work
-survives. Pass `force=true` to discard it. Herdr removes the worktree but never
-deletes the branch.
+Default collection closes the pane but leaves the worktree, workspace, and
+branch intact. Remove that worktree explicitly through Herdr after the code is
+safe. Use `retain=true` if you need the member to commit or correct its work.
+
+Explicit `close` refuses a dirty worktree and keeps the member open, so
+uncommitted work survives. Pass `force=true` to discard it. Herdr removes the
+worktree but never deletes the branch.
 
 ## Behavior that matters
 
