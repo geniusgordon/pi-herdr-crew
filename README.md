@@ -92,6 +92,37 @@ A local checkout installs from its path:
 pi install /path/to/pi-herdr-crew
 ```
 
+## Plan and execute with fresh members
+
+The [orchestrate skill](skills/orchestrate/SKILL.md) runs on explicit request.
+Install the package, not just the extension file. Inspect the [worker](examples/roles/worker.md)
+and [reviewer](examples/roles/reviewer.md) examples. To opt in, copy them from
+the package root without replacing existing roles:
+
+```sh
+set -e
+mkdir -p ~/.pi/agent/crew/roles
+cp -n examples/roles/worker.md examples/roles/reviewer.md ~/.pi/agent/crew/roles/
+```
+
+Check existing files for matching tools, compatible prompts and no skill preloads.
+Use `/reload` and ask Pi to call `crew action=roles`. Resolve any conflicts first.
+
+```
+/skill:orchestrate plan Add a CSV export. Write docs/export.md.
+```
+
+Review the plan. In a separate request, name the approved revision and limits:
+
+```
+/skill:orchestrate execute docs/export.md as just approved, unit A. Allow one worker and one reviewer. No corrections or commits.
+```
+
+The main Pi keeps decisions and checks the result. Each worker gets a worktree.
+A fresh reviewer reads the exact diff and new files in that worktree.
+The [dispatch guide](skills/orchestrate/references/dispatch.md) also works with other parent workflows.
+This is a prompt workflow, not a runtime permission gate. Worktrees do not confine shell access.
+
 ## The `crew` tool
 
 One tool, twelve actions.
@@ -230,7 +261,6 @@ A trusted project role overrides a global role with the same `name`.
 name: worker
 description: Implement one bounded change
 tools: read,bash,edit,write,grep,find,ls
-skills: implement,tdd
 ---
 
 Implement the assigned change. Run the relevant checks.
@@ -243,8 +273,10 @@ crew action=roles
 crew action=open member=worker-api role=worker task="Implement the API change."
 ```
 
-The Markdown body is appended to the Pi system prompt. `tools` is a real Pi
-tool allowlist. `skills` is an ordered, comma-separated list of Pi skills.
+The Markdown body is appended to the Pi system prompt. `tools` sets the Pi
+`--tools` list. It is not a sandbox. Pi can retain MCP access through codemode
+or tool search if enabled. Neither example includes those tools.
+`skills` is an optional, ordered, comma-separated list of Pi skills.
 Crew submits each `/skill:<name>` command in order before every task prompt.
 Each skill command uses a separate Pi turn because Herdr accepts one prompt per call.
 The final task still uses `brief.md` as its source of truth.
@@ -256,7 +288,7 @@ agents, but the reviewer role keeps a read-only `read,grep,find,ls` allowlist.
 
 ### Read-only member
 ```
-crew action=open    member=review-api task_id="error-audit" task="Read src/index.ts and audit every unhandled error path."
+crew action=open    member=review-api role=reviewer task_id="error-audit" task="Read src/index.ts and audit every unhandled error path."
 crew action=collect member=review-api
 crew action=result  task_id="error-audit" section="No timeout"
 ```
