@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -95,6 +95,23 @@ test("builds Pi arguments from role capabilities", () => {
   ]);
   assert.match(args[3]!, /\/reviewer-[a-f0-9]{16}\.md$/);
   rmSync(directory, { recursive: true, force: true });
+});
+
+test("the shipped worker and reviewer start directly on the brief with separate tool lists", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "crew-examples-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const [name, tools] of Object.entries({
+    worker: "read,bash,edit,write,grep,find,ls",
+    reviewer: "read,grep,find,ls",
+  })) {
+    const file = new URL(`../examples/roles/${name}.md`, import.meta.url);
+    const role = parseRole(readFileSync(file, "utf8"), file.pathname, "global");
+    assert.equal(role.name, name);
+    assert.deepEqual(buildRoleTaskPrompts(role, "brief"), ["brief"]);
+    const args = buildPiRoleArgs(role, directory);
+    assert.deepEqual(args.slice(0, 3), ["--tools", `${tools},crew_submit_result`, "--append-system-prompt"]);
+    assert.equal(readFileSync(args[3]!, "utf8").trim(), role.prompt);
+  }
 });
 
 test("accepts quoted names and a BOM", () => {
