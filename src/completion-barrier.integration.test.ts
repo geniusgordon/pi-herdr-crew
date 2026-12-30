@@ -7,7 +7,7 @@ import ts from "typescript";
 import { OwnershipStore } from "./ownership.ts";
 
 // Compile the real extension into an isolated directory with normal package resolution.
-async function harness() {
+async function harness(startup?: { provider: string; id: string; unknown?: boolean; wrongSession?: boolean }) {
   const root = await mkdtemp(join(process.cwd(), ".crew-test-"));
   const compiled = join(root, "compiled");
   await mkdir(compiled);
@@ -62,7 +62,12 @@ async function harness() {
         result = { agent: agents.get(args[2]!) };
       }
       else if (command === "worktree list") result = { worktrees: [] };
-      else if (command === "tab create") {
+      else if (command === "worktree create") {
+        result = { root_pane: { pane_id: "work-pane" }, workspace: { workspace_id: "tree" },
+          worktree: { path: join(root, "dirty-tree"), branch: "crew/work" } };
+      } else if (command === "worktree remove") {
+        return { code: 1, stdout: JSON.stringify({ error: { code: "dirty_worktree_requires_force", message: "dirty" } }), stderr: "" };
+      } else if (command === "tab create") {
         const pane = `pane-${++nextPane}`;
         result = { root_pane: { pane_id: pane }, tab: { tab_id: `tab-${nextPane}`, workspace_id: "workspace" } };
       } else if (command === "agent start") {
@@ -70,6 +75,23 @@ async function harness() {
         const name = args[2]!;
         const sessionPath = join(root, `${name}.jsonl`);
         await writeFile(sessionPath, "");
+        if (startup && args.includes("--crew-model-check")) {
+          const child = await import(pathToFileURL(join(compiled, "result-tool.js")).href);
+          const events = new Map<string, Function>();
+          child.default({
+            registerFlag() {}, registerTool() {},
+            getFlag: (name: string) => args[args.indexOf(`--${name}`) + 1],
+            on: (name: string, handler: Function) => events.set(name, handler),
+          });
+          const ctx = {
+            model: { provider: "vendor", id: "vendor/model-v1.2" },
+            modelRegistry: { getAll: () => startup.unknown ? [] : [startup] },
+            sessionManager: { getSessionFile: () => startup.wrongSession ? "different" : sessionPath },
+          };
+          await events.get("session_start")?.({ reason: "startup" }, ctx);
+          ctx.model = startup;
+          await events.get("resources_discover")!({ reason: "startup" }, ctx);
+        }
         const agent = { name, pane_id: args[args.indexOf("--pane") + 1], workspace_id: "workspace", cwd: root,
           agent_status: "idle", agent_session: { value: sessionPath } };
         agents.set(name, agent);
@@ -123,6 +145,51 @@ async function waitFor(predicate: () => boolean) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+test("open verifies an exact Pi startup model before dispatch and leaves defaults alone", async () => {
+  const startup = { provider: "vendor", id: "vendor/model-v1.2", unknown: false, wrongSession: false };
+  const h = await harness(startup);
+  const home = process.env.HOME;
+  process.env.HOME = h.ctx.cwd;
+  try {
+    const request = { action: "open", member: "selected", model: "vendor/vendor/model-v1.2", task: "audit" };
+    for (const model of ["", "bare", "p/*", "p/id:high", "p/--flag", "p/a b"]) {
+      await assert.rejects(h.call({ ...request, model }), /exact provider/);
+    }
+    await assert.rejects(h.call({ ...request, kind: "claude" }), /Only Pi/);
+    await assert.rejects(h.call({ ...request, action: "ask" }), /Only open/);
+    assert.ok(!h.commands.some((args) => args[1] === "create"));
+    for (const mismatch of [{ provider: "other" }, { id: "org/model-v1" }, { unknown: true }, { wrongSession: true }]) {
+      const original = { ...startup };
+      Object.assign(startup, mismatch);
+      await assert.rejects(h.call(request), /did not confirm/);
+      assert.equal(h.agents.has(request.member), false);
+      assert.equal(await h.ownership.get(request.member), undefined);
+      Object.assign(startup, original);
+    }
+    await assert.rejects(
+      h.call({ ...request, member: "work", worktree: true, model: "vendor/@cf/other" }),
+      /did not confirm.*dirty-tree/,
+    );
+    const removal = h.commands.find((args) => args[0] === "worktree" && args[1] === "remove");
+    assert.ok(removal && !removal.includes("--force"));
+    assert.equal(await h.ownership.get("work"), undefined);
+    assert.ok(!h.commands.some((args) => args[1] === "prompt"));
+    await h.call(request);
+    const start = h.commands.filter((args) => args[1] === "start").at(-1)!;
+    const pos = start.indexOf("--provider");
+    assert.ok(pos > start.indexOf("--"));
+    assert.deepEqual(start.slice(pos, pos + 4), ["--provider", "vendor", "--model", "vendor/vendor/model-v1.2"]);
+    assert.ok(h.commands.some((args) => args[1] === "prompt"));
+    await h.call({ action: "open", member: "usual" });
+    const usual = h.commands.filter((args) => args[1] === "start").at(-1)!;
+    assert.ok(!usual.some((arg) => ["--provider", "--model", "--crew-model-check"].includes(arg)));
+  } finally {
+    if (home === undefined) delete process.env.HOME;
+    else process.env.HOME = home;
+    await h.cleanup();
+  }
+});
 
 test("collect closes the member and leaves its result readable by task id", async () => {
   const h = await harness();

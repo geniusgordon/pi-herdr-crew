@@ -46,6 +46,7 @@ import {
   inHerdr,
   type Exec,
 } from "./herdr.js";
+import { clearModelCheck, modelArgs, verifyStartupModel } from "./model-selection.js";
 import { OwnershipConflictError, OwnershipStore, type OwnershipIdentity, type OwnershipRecord } from "./ownership.js";
 import {
   CREW_ROOT,
@@ -452,6 +453,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       member: string;
       cwd?: string;
       kind?: string;
+      model?: string;
       role?: string;
       worktree?: boolean;
       branch?: string;
@@ -482,6 +484,8 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     const role = params.role ? findRole(cwd, params.role, params.trust === true) : undefined;
     const kind = params.kind ?? role?.kind ?? "pi";
 
+    const checkId = params.model === undefined ? undefined : randomUUID();
+    const selection = checkId ? modelArgs(params.model!, kind, checkId) : [];
     if (role?.tools && kind !== "pi") {
       throw new Error(`Crew role ${JSON.stringify(role.name)} sets tools, which only Pi members support.`);
     }
@@ -557,6 +561,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
             `member: ${name}`,
             "--extension",
             RESULT_TOOL_EXTENSION,
+            ...selection,
             ...buildPiRoleArgs(role),
           ]
         : [];
@@ -583,15 +588,18 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
             `Complete any startup dialog and try again. Pane tail:\n${await tailPane(paneId, 20)}`,
         );
       }
+      if (checkId) await verifyStartupModel(checkId, reported, params.model!, signal);
       sessionPath = reported;
       status = String(agent?.agent_status ?? "unknown");
       ownershipRecord = await ownership.activate(ownershipRecord, { paneId, sessionPath });
     } catch (error) {
       // Never leave an orphan pane. It also deadlocks the member name.
       if (params.worktree && worktree) {
-        await herdr(exec, ["worktree", "remove", "--workspace", worktree.workspaceId, "--force"], {
-          timeoutMs: 30_000,
-        }).catch(() => {});
+        try {
+          await herdr(exec, ["worktree", "remove", "--workspace", worktree.workspaceId], { timeoutMs: 30_000 });
+        } catch (cleanupError) {
+          error = new Error(`${error}. Worktree cleanup failed at ${worktree.path}: ${cleanupError}`, { cause: error });
+        }
       } else if (tabId) {
         await herdr(exec, ["tab", "close", tabId], { timeoutMs: 15_000 }).catch(() => {});
       } else if (paneId) {
@@ -599,6 +607,8 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       }
       await ownership.release(ownershipRecord).catch(() => {});
       throw error;
+    } finally {
+      if (checkId) await clearModelCheck(checkId).catch(() => {});
     }
 
     if (!paneId || !workspaceId || !sessionPath || !status) {
@@ -625,6 +635,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       `  cwd     ${memberCwd}`,
       `  status  ${status}`,
     ];
+    if (params.model) lines.push(`  startup model  ${params.model}`);
     if (role) lines.push(`  role    ${role.name} (${role.source})`);
     if (role?.skills) lines.push(`  skills  ${role.skills.join(", ")}`);
     if (worktree) {
@@ -1601,6 +1612,9 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
             'For open: agent kind such as pi, claude, codex, or gemini. Role presets support Pi only and cannot use another kind. Defaults to "pi".',
         }),
       ),
+      model: Type.Optional(Type.String({
+        description: "Pi open only: exact provider/model ID to verify at startup. Omit to use Pi defaults.",
+      })),
       role: Type.Optional(
         Type.String({
           description:
@@ -1639,6 +1653,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         );
       }
 
+      if (params.model !== undefined && params.action !== "open") throw new Error("Only open accepts model.");
       // status and roles need no member. result accepts a task_id alone, because a task
       // lives in the orchestrator cwd and outlives the member that ran it.
       const optional = params.action === "batch" || params.action === "batch_cancel" || params.action === "status" || params.action === "roles" || (params.action === "result" && !!params.task_id);

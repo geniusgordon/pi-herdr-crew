@@ -1,10 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { reportStartupModel } from "./model-selection.js";
 import { assertResultToken, readResultCapability } from "./result-capability.js";
 import { publishResult } from "./result-publish.js";
 
 export default function (pi: ExtensionAPI) {
+  reportStartupModel(pi);
   pi.registerTool({
     name: "crew_submit_result",
     label: "Submit Crew Result",

@@ -195,6 +195,25 @@ Retain a member only for reuse, correction, or user takeover. Collect each task
 before the next dispatch. The final collection closes its pane unless retained.
 Use `close` for explicit cleanup of a retained member.
 
+### Select a startup model
+
+```
+crew action=open member=inspect-api role=reviewer model="connexmatrix-gpt/gpt-6.2-sol" task="Inspect the API."
+```
+
+Use an exact, case-sensitive `provider/model` from `pi --list-models`.
+Use letters, digits, dots, underscores and hyphens. Start each slash-separated
+segment with a letter, digit or underscore. Model segments may also use `@`,
+including an initial `@` such as `@cf`. Omit patterns and thinking suffixes.
+Only Pi `open` accepts `model`. Without it, Pi selects its usual default.
+
+Crew passes the provider and the full model reference. After Pi runs the
+`session_start` handlers, the child confirms the selected catalog entry and
+session at resource discovery. An unknown model, mismatch or
+missing confirmation fails startup. This checks the initial selection, not
+credentials, provider availability or later model switches. Use a fresh
+`open`, not `ask`, to select a different model.
+
 ### Role presets
 
 Put reusable Pi member instructions in a role file:
