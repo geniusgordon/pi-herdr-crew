@@ -123,6 +123,42 @@ A fresh reviewer reads the exact diff and new files in that worktree.
 The [dispatch guide](skills/orchestrate/references/dispatch.md) also works with other parent workflows.
 This is a prompt workflow, not a runtime permission gate. Worktrees do not confine shell access.
 
+### Optional: use a gstack plan or workflow
+
+Choose one execution owner. Neither package needs to import the other.
+
+- **Plan only:** run `/skill:gstack-plan` with your goal. Review the Markdown
+  plan, then explicitly authorize `/skill:orchestrate execute` with its absolute
+  path, revision, units, and call limits. No gstack skill runs inside a role.
+- **Full gstack workflow:** invoke `/skill:gstack-execute-plan` instead of
+  `/skill:orchestrate`. Supply the approved scope and limits. Ask the main Pi
+  to use fresh crew workers and reviewers via the absolute path to
+  `skills/orchestrate/references/dispatch.md` in this package. Require it to
+  stop rather than substitute main-session edits when delegation is unavailable.
+  Keep the Verify Result and Review contracts with that gstack installation.
+  Resolve them from the active workflow and pass the relevant absolute paths
+  to members. Preserve the test-design reference when tests change. The main
+  Pi owns verification, finding disposition and any authorized local commits.
+
+A plan or reference grants no permissions. Do not preload an execution workflow
+in a worker. If a required contract is missing, stop before edits.
+
+### Manual integration checks
+
+Use disposable Git repositories, authorized session limits and a current Herdr
+integration. Record session IDs, observed tools, worktree paths, checks and
+reviewed revisions. Do not infer acceptance from a completion notification.
+
+| Scenario | Expected observation |
+| --- | --- |
+| Standalone, no gstack | Planning stops without dispatch. Approved execution creates distinct worker and reviewer sessions. |
+| External Markdown plan | Only the approved unit changes. The reviewer receives the diff and all new files. |
+| External execution owner | One parent resolves contracts, verifies the work and obtains independent review before commit. |
+| Required gstack reference absent | The gstack owner stops before any product edit. Confirm unchanged files. Standalone execution still works without that reference. |
+| Budget exhausted during a unit | Preserve changes and evidence. Report pending acceptance. No commit or next unit. |
+| Correction authorized | A fresh worker receives the verified prior changes. A new reviewer checks the corrected revision. |
+| Index or worktree changes after review | Acceptance stops until affected checks and review cover the new state. |
+
 ## The `crew` tool
 
 One tool, twelve actions.
