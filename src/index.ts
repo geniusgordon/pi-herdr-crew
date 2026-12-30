@@ -454,6 +454,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       cwd?: string;
       kind?: string;
       model?: string;
+      mcp?: boolean;
       role?: string;
       worktree?: boolean;
       branch?: string;
@@ -557,6 +558,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         ? [
             "--",
             trustFlag,
+            ...(params.mcp === false ? ["--no-mcp"] : []),
             "--name",
             `member: ${name}`,
             "--extension",
@@ -1612,6 +1614,9 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
             'For open: agent kind such as pi, claude, codex, or gemini. Role presets support Pi only and cannot use another kind. Defaults to "pi".',
         }),
       ),
+      mcp: Type.Optional(Type.Boolean({
+        description: "Pi open only: false passes --no-mcp to disable built-in MCP. True or omitted uses child Pi settings.",
+      })),
       model: Type.Optional(Type.String({
         description: "Pi open only: exact provider/model ID to verify at startup. Omit to use Pi defaults.",
       })),
@@ -1654,6 +1659,10 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       }
 
       if (params.model !== undefined && params.action !== "open") throw new Error("Only open accepts model.");
+      if (params.mcp !== undefined) {
+        if (params.action !== "open") throw new Error("Only open accepts mcp.");
+        if (params.kind !== undefined && params.kind !== "pi") throw new Error("Only Pi members support mcp.");
+      }
       // status and roles need no member. result accepts a task_id alone, because a task
       // lives in the orchestrator cwd and outlives the member that ran it.
       const optional = params.action === "batch" || params.action === "batch_cancel" || params.action === "status" || params.action === "roles" || (params.action === "result" && !!params.task_id);

@@ -146,6 +146,28 @@ async function waitFor(predicate: () => boolean) {
   }
 }
 
+test("only Pi open can disable built-in MCP, independently of project trust", async () => {
+  const h = await harness();
+  try {
+    const request = { action: "open", member: "local", mcp: false };
+    await assert.rejects(h.call({ ...request, action: "ask" }), /Only open accepts mcp/);
+    await assert.rejects(h.call({ ...request, kind: "claude", mcp: true }), /Only Pi members/);
+    assert.ok(!h.commands.some((args) => args[1] === "create"));
+    await h.call(request);
+    await h.call({ ...request, member: "trusted", kind: "pi", trust: true, worktree: true });
+    await h.call({ ...request, member: "configured", mcp: true });
+    await h.call({ action: "open", member: "default" });
+    const starts = h.commands.filter((args) => args[1] === "start");
+    assert.deepEqual(starts.map((args) => args.slice(args.indexOf("--") + 1, args.indexOf("--name"))), [
+      ["--no-approve", "--no-mcp"],
+      ["--approve", "--no-mcp"],
+      ["--no-approve"],
+      ["--no-approve"],
+    ]);
+    assert.ok(starts.every((args) => args.includes("--extension")));
+  } finally { await h.cleanup(); }
+});
+
 test("open verifies an exact Pi startup model before dispatch and leaves defaults alone", async () => {
   const startup = { provider: "vendor", id: "vendor/model-v1.2", unknown: false, wrongSession: false };
   const h = await harness(startup);

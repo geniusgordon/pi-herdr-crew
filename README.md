@@ -262,6 +262,23 @@ Retain a member only for reuse, correction, or user takeover. Collect each task
 before the next dispatch. The final collection closes its pane unless retained.
 Use `close` for explicit cleanup of a retained member.
 
+### Control built-in MCP
+
+```
+crew action=open member=review-local role=reviewer mcp=false task="Review the supplied snapshot."
+```
+
+Only Pi `open` accepts `mcp`. Set `mcp=false` to pass `--no-mcp` to the child.
+This disables Pi's built-in MCP connections and tools, independently of
+`trust`, role tools and model choice. Use a child Pi version that lists
+`--no-mcp` in `pi --help` (verified on 1.12.0). Do not rely on older versions
+that ignore unknown flags.
+
+Omit `mcp` or set it to `true` to use the child's normal settings. This does
+not force a server on or inherit the parent's CLI flags. Open a new member
+to change the selection. This switch cannot block independent extensions
+or shell commands from connecting to a network.
+
 ### Select a startup model
 
 ```

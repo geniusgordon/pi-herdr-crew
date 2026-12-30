@@ -15,7 +15,7 @@ Resolve all paths before dispatch. Each new member starts without the parent con
 ## Open
 
 Use a new member and task ID for each attempt. Use unique lowercase names like `a7-worker-1` and `a7-review-1`.
-Use `kind: "pi"`, `trust: false`, and file mode (omit `inline`). If a model is required, pass its exact `provider/id` as `model` on every open. Stop on failure; never retry on defaults.
+Use `kind: "pi"`, `trust: false`, and file mode (omit `inline`). For local assignments, pass `mcp: false` on every open unless the caller explicitly requires authorized MCP access. Check that the crew schema supports `mcp` and the child Pi lists `--no-mcp` in `pi --help`. Stop if required restrictions cannot be met. This disables built-in MCP, not independent clients or shell networking. If a model is required, pass its exact `provider/id` as `model` on every open. Stop on failure; never retry on defaults.
 Give the task a complete goal, acceptance criteria, exclusions, allowed paths, checks, forbidden actions and report requirements.
 Put absolute plan, reference and evidence paths in `context`. Never forward task tokens, transcripts or another member's raw brief.
 
