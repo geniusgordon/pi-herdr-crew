@@ -30,12 +30,14 @@ import {
   assertCanDispatch,
   classifyTaskCompletion,
   finalizeCollectedTask,
+  isDeadlineDue,
   isLiveObservation,
   isSamePending,
   notificationState,
   releaseWatcher,
   rollbackDispatch,
   shouldCheckState,
+  shouldRemind,
 } from "./async-lifecycle.js";
 import { CompletionBarriers, BATCH_ENTRY, type TaskBinding } from "./completion-barrier.js";
 import {
@@ -50,6 +52,7 @@ import { clearModelCheck, modelArgs, verifyStartupModel } from "./model-selectio
 import { OwnershipConflictError, OwnershipStore, type OwnershipIdentity, type OwnershipRecord } from "./ownership.js";
 import {
   CREW_ROOT,
+  DEFAULT_RESULT_BYTES,
   findLatestResult,
   inspectResult,
   listTaskFiles,
@@ -60,6 +63,7 @@ import {
   renderPrompt,
   reserveTurn,
   taskPaths,
+  worktreeCleanup,
   writeBrief,
   writeIgnore,
   type MarkdownDisplay,
@@ -105,6 +109,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
   const watchers = new Map<string, AbortController>();
   const supervisors = new Map<string, Promise<void>>();
   const ownershipWrites = new Map<string, Promise<void>>();
+  const eventCommits = new Set<Promise<unknown>>();
   const dispatches = new Map<string, Promise<unknown>>();
   let ownerSessionId = "";
   let lifecycleEpoch = 0;
@@ -166,6 +171,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
 
   pi.on("session_shutdown", async () => {
     stopWatchers();
+    await Promise.allSettled(eventCommits);
     await Promise.allSettled(ownershipWrites.values());
     ownershipWrites.clear();
   });
@@ -175,38 +181,34 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     ctx.ui.setStatus("herdr-crew", open.length ? `members: ${open.map((m) => m.name).join(" ")}` : undefined);
   }
 
-  function queueOwnershipWrite(member: Member, reportError: boolean): Promise<void> {
+  /**
+   * Copy the member to its ownership record.
+   *
+   * The write reads the registry after it holds the lock. A queued copy could
+   * otherwise overwrite an event marker that was recorded while it waited.
+   */
+  function queueOwnershipWrite(member: Member): Promise<void> {
     const identity = ownershipIdentity(member);
     if (!identity) return Promise.resolve();
     const previous = ownershipWrites.get(member.name) ?? Promise.resolve();
-    const write = previous.then(() => ownership.saveMember(identity, member)).then(() => undefined);
-    const tracked = reportError
-      ? write.catch((error) => console.error(`Crew ownership persistence failed for ${member.name}:`, error))
-      : write;
+    const write = previous.then(() => ownership.runAndSave(identity, () => {
+      const latest = registry.openMembers().find((item) =>
+        item.name === member.name && item.ownership?.memberId === identity.memberId && item.ownership.generation === identity.generation);
+      return { result: undefined, member: latest ?? member };
+    }));
+    const tracked = write.catch((error) => console.error(`Crew ownership persistence failed for ${member.name}:`, error));
     ownershipWrites.set(member.name, tracked);
     void tracked.finally(() => {
       if (ownershipWrites.get(member.name) === tracked) ownershipWrites.delete(member.name);
-    }).catch(() => {});
-    return tracked;
+    });
+    return write;
   }
 
-  function persist(member: Member): void {
+  /** Record the member now. Await the result only when the caller must report a failed ownership write. */
+  function persist(member: Member): Promise<void> {
     registry.put(member);
     pi.appendEntry(CREW_ENTRY, member);
-    void queueOwnershipWrite(member, true);
-  }
-
-  async function persistDurably(member: Member): Promise<void> {
-    const previous = registry.openNames().includes(member.name) ? registry.get(member.name) : undefined;
-    try {
-      await queueOwnershipWrite(member, false);
-      registry.put(member);
-      pi.appendEntry(CREW_ENTRY, member);
-    } catch (error) {
-      if (previous) registry.put(previous);
-      else registry.discard(member.name);
-      throw error;
-    }
+    return queueOwnershipWrite(member);
   }
 
   async function flushOwnership(name: string): Promise<void> {
@@ -272,13 +274,15 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       throw new Error(`Batch ${id} has a member operation in progress. Cancel it after that operation finishes.`);
     }
     batches.cancel(id, ownerSessionId);
+    const writes: Promise<void>[] = [];
     for (const member of members) {
       if (!member.pending) continue;
       watchers.get(member.name)?.abort();
       watchers.delete(member.name);
-      await persistDurably({ ...member, pending: { ...member.pending, batchId: undefined, notifiedState: undefined } });
+      writes.push(persist({ ...member, pending: { ...member.pending, batchId: undefined, notifiedState: undefined } }));
       watchPending(member.name);
     }
+    await Promise.all(writes);
     return ok(`Batch ${id} cancelled. Children remain open; ordinary completion notifications resume.`, { batchId: id });
   }
 
@@ -344,7 +348,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         (wt: any) => wt?.is_linked_worktree && wt?.open_workspace_id === member.workspaceId,
       );
       if (match) {
-        member.worktree = { path: String(match.path), branch: String(match.branch), workspaceId: member.workspaceId };
+        member.worktree = { ...saved?.worktree, path: String(match.path), branch: String(match.branch), workspaceId: member.workspaceId };
       }
     }
 
@@ -399,9 +403,11 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     }
     const sessionPath = record.sessionPath;
 
-    if (paneId === member.paneId && tabId === member.tabId) return member;
+    // A watcher can record an event during the lookups, so change only the pane data.
+    const current = registry.get(name);
+    if (paneId === current.paneId && tabId === current.tabId) return current;
 
-    const refreshed: Member = { ...member, paneId, tabId, sessionPath };
+    const refreshed: Member = { ...current, paneId, tabId, sessionPath };
     persist(refreshed);
     return refreshed;
   }
@@ -464,6 +470,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       task_id?: string;
       context?: string;
       inline?: boolean;
+      deadline_seconds?: number;
       batch_id?: string;
       epoch?: number;
     },
@@ -526,6 +533,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         branch: result.worktree.branch,
         workspaceId: result.workspace.workspace_id,
         sourceWorkspaceId: source,
+        sourcePath: cwd,
       };
       // The member runs in the worktree, not in the source checkout. Every brief
       // and result must land where the member can read and write them.
@@ -657,6 +665,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
           task_id: params.task_id,
           context: params.context,
           inline: params.inline,
+          deadline_seconds: params.deadline_seconds,
           batch_id: params.batch_id,
           epoch: params.epoch,
         },
@@ -685,6 +694,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       task_id?: string;
       inline?: boolean;
       context?: string;
+      deadline_seconds?: number;
       batch_id?: string;
       epoch?: number;
     },
@@ -749,7 +759,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         }),
       );
       prompt = renderPrompt(paths.brief);
-      onUpdate?.(ok(`Wrote ${paths.briefRelative}. ${member.name} is working...`));
+      onUpdate?.(ok(`Wrote ${paths.brief}. ${member.name} is working...`));
     } else {
       onUpdate?.(ok(`${member.name} is working...`));
     }
@@ -787,7 +797,11 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     const baseline = (await readTranscript(member.sessionPath).catch(() => undefined))?.turnCount ?? 0;
     if (params.batch_id && !batches.has(params.batch_id)) throw new Error("The dispatch batch is no longer on the active branch.");
     const groupedBatch = params.batch_id && batches.active(params.batch_id) ? params.batch_id : undefined;
-    const pending: Pending = { taskId, turn, baseline, result: useFile ? paths.result : undefined, sentAt: Date.now(), batchId: groupedBatch };
+    const sentAt = Date.now();
+    const pending: Pending = {
+      taskId, turn, baseline, result: useFile ? paths.result : undefined, sentAt, batchId: groupedBatch,
+      deadlineAt: params.deadline_seconds === undefined ? undefined : sentAt + params.deadline_seconds * 1_000,
+    };
     const pendingMember = { ...member, task: taskId, turns: turn, lastResult: pending.result, pending };
     await flushOwnership(member.name);
     const setupIdentity = ownershipIdentity(member) as OwnershipIdentity;
@@ -818,12 +832,12 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       if (params.epoch !== undefined && params.epoch !== lifecycleEpoch) throw error;
       if (error instanceof HerdrError && error.code === "cli_usage") {
         if (boundPending.batchId) batches.observe(boundPending.batchId, taskBinding(boundMember, boundPending), "dispatch-failed");
-        await persistDurably(rollbackDispatch(member, boundPending));
+        await persist(rollbackDispatch(member, boundPending));
         throw error;
       }
       if (error instanceof HerdrError && error.code === "agent_blocked") {
         if (pending.batchId) batches.observe(pending.batchId, taskBinding(pendingMember, pending), "dispatch-failed");
-        await persistDurably(rollbackDispatch(member, pending));
+        await persist(rollbackDispatch(member, pending));
         const tail = await tailPane(member.paneId, 30);
         return ok(
           [
@@ -848,9 +862,11 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     return ok(
       [
         `Member ${member.name} started task ${taskId}.`,
-        useFile ? `It writes ${paths.resultRelative}.` : `It answers inline.`,
+        useFile ? `It writes ${paths.result}.` : `It answers inline.`,
         pending.batchId ? `Completion belongs to batch ${pending.batchId}; only the aggregate completion wakes the parent.` :
           `The main agent receives a notification when the task settles.`,
+        ...(params.deadline_seconds === undefined ? [] :
+          [`Crew checks it after ${params.deadline_seconds}s and sends one reminder if it is still unsettled.`]),
       ].join("\n"),
       { member: member.name, task: taskId, pending: true, display },
     );
@@ -928,12 +944,12 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       .join(" · ");
 
     if (useFile) {
-      const info = await inspectResult(paths.result, ctx.cwd);
+      const info = await inspectResult(paths.result);
 
       if (!info.exists) {
         return ok(
           [
-            `Member ${member.name} is settled, but ${info.relative} does not exist yet.`,
+            `Member ${member.name} is settled, but ${info.path} does not exist yet.`,
             `Task ${taskId} stays pending. Wait for the completion notification.`,
           ].join("\n"),
           { member: member.name, state, resultMissing: true, pending: true },
@@ -948,10 +964,12 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
         [
           transcript.final?.trim() || "(the member sent no summary line)",
           "",
-          `Result: ${info.relative} (${info.bytes} bytes, ${info.lines} lines)`,
+          `Result: ${info.path} (${info.bytes} bytes, ${info.lines} lines)`,
           info.headings.length ? `Sections:\n${info.headings.map((h) => `  ${h}`).join("\n")}` : "",
-          extras.length ? `Also in ${paths.dirRelative}/: ${extras.map((f) => `${f.name} (${f.bytes}B)`).join(", ")}` : "",
-          `Read one section with action "result", task_id "${taskId}", and a section name, or read the file directly.`,
+          extras.length ? `Also in ${paths.dir}/: ${extras.map((f) => `${f.name} (${f.bytes}B)`).join(", ")}` : "",
+          info.bytes <= DEFAULT_RESULT_BYTES
+            ? `Read the full result with action "result" and task_id "${taskId}".`
+            : `Read one section with action "result", task_id "${taskId}", and a section name, or read the file directly.`,
           "",
           `--- ${meta}`,
         ]
@@ -1017,17 +1035,19 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     const note = cleanupError
       ? `Result collected, but pane closure failed: ${cleanupError}. Use action "close" with member "${member.name}" for cleanup.`
       : closed
-        ? `Member ${member.name} closed.${member.worktree ? ` Worktree preserved at ${member.worktree.path}; remove it explicitly after the code is safe.` : ""}`
+        ? `Member ${member.name} closed.${member.worktree ? ` Worktree preserved at ${member.worktree.path}; ${member.worktree.sourcePath
+            ? `after the code is safe, remove it with:\n${worktreeCleanup({ ...member.worktree, sourcePath: member.worktree.sourcePath })}`
+            : "remove it explicitly after the code is safe."}` : ""}`
         : `Member ${member.name} retained for reuse or inspection.`;
     return ok(`${result.content.map((item) => item.text).join("\n")}\n${note}`,
       { ...result.details as object, collected: true, closed, ...(cleanupError ? { cleanupError } : {}) });
   }
 
   /**
-   * Describe or slice the member's result file.
+   * Read the member's result file within a byte limit.
    *
-   * Without a section name this returns the shape only, never the body. That is
-   * the point: the parent decides what to pull in.
+   * Without a section name a result that fits the limit returns whole. A larger
+   * result returns its shape only, so the parent decides what to pull in.
    */
   async function readResult(
     params: { member?: string; section?: string; max_bytes?: number; task_id?: string },
@@ -1053,26 +1073,29 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     const path = cached ?? (await findLatestResult(ctx.cwd, taskId));
     if (!path) {
       throw new Error(
-        `No result file in ${CREW_ROOT}/${taskId}. Run action "ask" without inline true first.`,
+        `No result file in ${join(ctx.cwd, CREW_ROOT, taskId)}. Run action "ask" without inline true first.`,
       );
     }
     // Cache only the member's own current task, or a foreign read poisons it.
-    if (member && !dispatches.has(member.name) && taskId === (member.task ?? member.name) && path !== member.lastResult) {
-      persist({ ...member, lastResult: path });
+    const current = member && registry.openMembers().find((item) => item.name === member.name);
+    const sameTurn = current?.ownership?.memberId === member?.ownership?.memberId &&
+      current?.task === member?.task && current?.turns === member?.turns;
+    if (current && sameTurn && !dispatches.has(current.name) && taskId === (current.task ?? current.name) && path !== current.lastResult) {
+      persist({ ...current, lastResult: path });
     }
 
     const display = await readMarkdownDisplay(path, ctx.cwd, "result");
-    const info: ResultInfo = await inspectResult(path, ctx.cwd);
-    if (!info.exists) throw new Error(`Result file ${info.relative} does not exist.`);
+    const info: ResultInfo = await inspectResult(path);
+    if (!info.exists) throw new Error(`Result file ${info.path} does not exist.`);
 
-    if (!params.section) {
+    if (!params.section && info.bytes > (params.max_bytes ?? DEFAULT_RESULT_BYTES)) {
       const files = await listTaskFiles(ctx.cwd, taskId);
       return ok(
         [
-          `${info.relative} · ${info.bytes} bytes · ${info.lines} lines`,
+          `${info.path} · ${info.bytes} bytes · ${info.lines} lines`,
           info.headings.length ? `Sections:\n${info.headings.map((h) => `  ${h}`).join("\n")}` : "(no headings)",
           files.length > 2 ? `Task directory: ${files.map((f) => `${f.name} (${f.bytes}B)`).join(", ")}` : "",
-          `Pass a section name to read one section.`,
+          `Pass a section name to read one section, or raise max_bytes to read the full result.`,
         ]
           .filter((line) => line !== "")
           .join("\n"),
@@ -1080,8 +1103,10 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       );
     }
 
+    // The body is already the full text. A display would render it twice.
+    const shown = params.section ? { section: params.section, display } : {};
     const body = await readSection(path, { section: params.section, maxBytes: params.max_bytes });
-    return ok(body, { member: member?.name, task: taskId, section: params.section, display });
+    return ok(body, { member: member?.name, task: taskId, ...shown });
   }
 
   /**
@@ -1137,7 +1162,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
 
     const state = await memberState(member);
     const resultExists = pending.result
-      ? (await inspectResult(pending.result, process.cwd())).exists
+      ? (await inspectResult(pending.result)).exists
       : true;
     const startsInlineSettle =
       pending.result === undefined &&
@@ -1183,7 +1208,56 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     supervisors.set(memberName, supervisor);
   }
 
-  /** Notify the parent once when a detached task finishes or needs attention. */
+  /**
+   * Send one task event and record it on the pending task under the ownership lock.
+   *
+   * Returns false when the watcher must stop: the task changed, the watcher was
+   * replaced, or another session owns the member. An unsent event is never recorded.
+   */
+  async function sendTaskEvent(
+    memberName: string, pending: Pending, identity: OwnershipIdentity,
+    event: { content: string; details: object; record: Partial<Pending> },
+    signal: AbortSignal, epoch: number,
+  ): Promise<boolean> {
+    let recorded: Member | undefined;
+    const commit = ownership.runAndSave(identity, () => {
+      const current = registry.get(memberName);
+      if (signal.aborted || epoch !== lifecycleEpoch || !isSamePending(current.pending, pending)) {
+        return { result: false, member: current };
+      }
+      pi.sendMessage(
+        {
+          customType: "herdr-crew-event",
+          content: event.content,
+          display: true,
+          details: { member: memberName, taskId: pending.taskId, turn: pending.turn, ...event.details },
+        },
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+      // Record in the same synchronous step as the send. A reload or a failed
+      // ownership write after this point then cannot send the event again.
+      const updated: Member = { ...current, pending: { ...current.pending, ...event.record } };
+      registry.put(updated);
+      recorded = updated;
+      pi.appendEntry(CREW_ENTRY, updated);
+      return { result: true, member: updated };
+    });
+    eventCommits.add(commit);
+    try {
+      return await commit;
+    } catch (error) {
+      if (error instanceof OwnershipConflictError) return false;
+      // An unsent event stays unrecorded, so the next watcher tick sends it again.
+      console.error(`Crew notification failed for ${memberName}:`, error);
+      // A sent event needs only its ownership record repaired.
+      if (recorded) void queueOwnershipWrite(recorded);
+      return true;
+    } finally {
+      eventCommits.delete(commit);
+    }
+  }
+
+  /** Notify the parent once when a detached task finishes, needs attention, or passes its deadline. */
   async function supervisePending(memberName: string, signal: AbortSignal, epoch: number): Promise<void> {
     let tick = 0;
     while (!signal.aborted) {
@@ -1198,6 +1272,8 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       const pending = member.pending;
       if (!pending) return;
 
+      // Decide before the query, so the observation is never older than the deadline.
+      const due = isDeadlineDue(pending);
       const outcome = await inspectTurn(member, pending, shouldCheckState(pending, tick));
       if (pending.batchId && !batches.has(pending.batchId)) return;
       if (signal.aborted || epoch !== lifecycleEpoch) return;
@@ -1221,45 +1297,29 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
 
       if (state) {
         if (pending.notifiedState !== state) {
-          const current = registry.get(memberName);
-          if (!isSamePending(current.pending, pending)) return;
-
           const action = state === "done"
             ? `Call crew with action "collect" and member "${member.name}".`
             : state === "blocked"
               ? `Inspect member "${member.name}", answer its dialog with action "keys", then wait for the next notification.`
               : `Call crew with action "collect" and member "${member.name}" to inspect the lost task.`;
-          try {
-            const updatedMember = { ...current, pending: { ...current.pending, notifiedState: state } } as Member;
-            await ownership.runAndSave(identity, () => {
-              if (signal.aborted || epoch !== lifecycleEpoch) return { result: undefined, member: current };
-              pi.sendMessage(
-                {
-                  customType: "herdr-crew-event",
-                  content: `Crew task ${pending.taskId} is ${state}. ${action}`,
-                  display: true,
-                  details: { member: member.name, taskId: pending.taskId, turn: pending.turn, state },
-                },
-                { deliverAs: "followUp", triggerTurn: true },
-              );
-              return { result: undefined, member: updatedMember };
-            });
-            registry.put(updatedMember);
-            pi.appendEntry(CREW_ENTRY, updatedMember);
-          } catch (error) {
-            if (error instanceof OwnershipConflictError) return;
-            console.error(`Crew notification failed for ${memberName}:`, error);
-            await sleep(1_000);
-            continue;
-          }
-
+          const event = { content: `Crew task ${pending.taskId} is ${state}. ${action}`, details: { state }, record: { notifiedState: state } };
+          if (!(await sendTaskEvent(memberName, pending, identity, event, signal, epoch))) return;
         }
-        if (state !== "blocked") return;
+        if (state !== "blocked" && registry.get(memberName).pending?.notifiedState === state) return;
       } else if (pending.notifiedState === "blocked" && isLiveObservation(outcome)) {
         const current = registry.get(memberName);
         if (!isSamePending(current.pending, pending)) return;
         const updatedPending: Pending = { ...current.pending, notifiedState: undefined };
         persist({ ...current, pending: updatedPending });
+      } else if (due && outcome.kind === "pending" && shouldRemind(pending, outcome)) {
+        const seconds = Math.round((pending.deadlineAt! - pending.sentAt) / 1_000);
+        const event = {
+          content: `Crew task ${pending.taskId} passed its ${seconds}s deadline. Observed state: ${outcome.state}. ` +
+            `Inspect member "${member.name}" once with action "trace". The task stays pending, and a later completion still notifies.`,
+          details: { state: "deadline", observedState: outcome.state },
+          record: { deadlineNotified: true },
+        };
+        if (!(await sendTaskEvent(memberName, pending, identity, event, signal, epoch))) return;
       }
 
       tick += 1;
@@ -1444,7 +1504,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
     );
     const current = registry.get(member.name);
     if (current.pending?.notifiedState === "blocked") {
-      await persistDurably({ ...current, pending: { ...current.pending, notifiedState: undefined } });
+      await persist({ ...current, pending: { ...current.pending, notifiedState: undefined } });
     }
     await sleep(400);
     return ok([`Sent ${keys.join(" ")} to ${member.name}. State: ${await memberState(member)}.`, "", await tailPane(member.paneId, 20)].join("\n"));
@@ -1526,7 +1586,7 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       "  ask     - write a brief and dispatch a task to an open member\n" +
       "  adopt   - explicitly transfer a live member to this Pi session\n" +
       "  collect - return a settled result and close its pane; retain true keeps it open\n" +
-      "  result  - list the result file sections, or return one named section\n" +
+      "  result  - return a small result in full, list the sections of a large one, or return one named section\n" +
       "  status - one line per member with live Herdr state: idle, working, blocked, done\n" +
       "  trace  - the member's tool calls and messages in order, for a member that answered badly\n" +
       "  keys   - send logical keys such as esc or ctrl+c to a blocked member\n" +
@@ -1548,7 +1608,8 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       "For worktree open, set cwd to the source Git repository root. Do not use a workspace root, a symlinked checkout, or the current feature worktree.",
       "Pass a task_id to crew action ask when one member runs several tasks, because each task_id gets its own directory.",
       "Restate every needed fact in the crew task text, because a member starts with an empty conversation.",
-      "Let crew action ask use its default file protocol for a long answer, then pull one section with action result.",
+      "Let crew action ask use its default file protocol for a long answer, then read it with action result.",
+      "Set deadline_seconds on crew open or ask when a stuck task must not wait forever. Do not start a separate timer.",
       "Use crew with inline true only for a one-line answer, where a result file costs more than it saves.",
       "Trust only idle and done from crew action status; unknown does not prove that a member finished.",
       "Use crew with action trace, not the terminal, when a member answers badly.",
@@ -1586,13 +1647,20 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
             "Use it for a one-line answer only.",
         }),
       ),
+      deadline_seconds: Type.Optional(
+        Type.Number({
+          description:
+            "For ask and open with a task: seconds after dispatch until crew checks the task and sends one reminder if it is still unsettled. " +
+            "The task keeps running. A task that already settled sends only its completion.",
+        }),
+      ),
       section: Type.Optional(
         Type.String({
-          description: "For result: a heading substring. Without it the action lists the sections and returns no body.",
+          description: "For result: a heading substring. Without it the action returns the full result, or lists the sections when the result exceeds max_bytes.",
         }),
       ),
       max_bytes: Type.Optional(
-        Type.Number({ description: "For result: maximum bytes to return. Defaults to 8000." }),
+        Type.Number({ description: `For result: maximum bytes to return. Defaults to ${DEFAULT_RESULT_BYTES}.` }),
       ),
       cwd: Type.Optional(
         Type.String({
@@ -1662,6 +1730,14 @@ export default function (pi: ExtensionAPI, ownershipRoot = OWNERSHIP_ROOT) {
       if (params.mcp !== undefined) {
         if (params.action !== "open") throw new Error("Only open accepts mcp.");
         if (params.kind !== undefined && params.kind !== "pi") throw new Error("Only Pi members support mcp.");
+      }
+      if (params.deadline_seconds !== undefined) {
+        if (!["open", "ask"].includes(params.action) || !params.task?.trim()) {
+          throw new Error("Only open or ask with a task accepts deadline_seconds.");
+        }
+        if (!Number.isFinite(params.deadline_seconds) || params.deadline_seconds <= 0) {
+          throw new Error("deadline_seconds must be a positive number.");
+        }
       }
       // status and roles need no member. result accepts a task_id alone, because a task
       // lives in the orchestrator cwd and outlives the member that ran it.

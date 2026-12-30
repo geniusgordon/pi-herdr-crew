@@ -21,6 +21,9 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 /** Root that holds one directory per task, relative to the orchestrator cwd. */
 export const CREW_ROOT = ".pi/crew";
 
+/** Largest result or section that one read returns by default. */
+export const DEFAULT_RESULT_BYTES = 12_000;
+
 export type Paths = {
   /** Absolute task directory in the orchestrator cwd. One directory per task. */
   dir: string;
@@ -28,12 +31,6 @@ export type Paths = {
   brief: string;
   /** Absolute result path, written by the member, read by the orchestrator. */
   result: string;
-  /** Task directory relative to the orchestrator cwd, for display. */
-  dirRelative: string;
-  /** Brief path relative to the orchestrator cwd, for display. */
-  briefRelative: string;
-  /** Result path relative to the orchestrator cwd, for display. */
-  resultRelative: string;
 };
 
 /**
@@ -58,11 +55,8 @@ export function taskPaths(orchestratorCwd: string, task: string, turn: number): 
   const suffix = turn > 1 ? `-${turn}` : "";
   return {
     dir,
-    dirRelative: `${CREW_ROOT}/${task}`,
     brief: join(dir, `brief${suffix}.md`),
     result: join(dir, `result${suffix}.md`),
-    briefRelative: `${CREW_ROOT}/${task}/brief${suffix}.md`,
-    resultRelative: `${CREW_ROOT}/${task}/result${suffix}.md`,
   };
 }
 
@@ -238,7 +232,6 @@ export function readDisplayMarkdown(orchestratorCwd: string, path: string): stri
 
 export type ResultInfo = {
   path: string;
-  relative: string;
   exists: boolean;
   bytes: number;
   lines: number;
@@ -249,12 +242,11 @@ export type ResultInfo = {
 /**
  * Describe the result file without returning its body.
  *
- * This is the whole saving. The parent learns the shape and reads a section
- * only when it needs one.
+ * The parent learns the size and shape, then reads a small result whole or a
+ * large result by section.
  */
-export async function inspectResult(path: string, orchestratorCwd: string): Promise<ResultInfo> {
-  const rel = isAbsolute(path) ? relative(orchestratorCwd, path) : path;
-  const info: ResultInfo = { path, relative: rel, exists: false, bytes: 0, lines: 0, headings: [] };
+export async function inspectResult(path: string): Promise<ResultInfo> {
+  const info: ResultInfo = { path, exists: false, bytes: 0, lines: 0, headings: [] };
 
   try {
     const stats = await stat(path);
@@ -355,13 +347,25 @@ export async function listTaskFiles(orchestratorCwd: string, task: string): Prom
   return files.filter((file): file is { name: string; bytes: number } => file !== undefined).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * Commands that remove a preserved worktree after its pane closed.
+ *
+ * Closing the last pane also closes the Herdr workspace, so Herdr cannot remove
+ * the worktree by workspace id. Git refuses a dirty worktree and an unmerged branch.
+ */
+export function worktreeCleanup(worktree: { path: string; branch: string; sourcePath: string }): string {
+  const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+  const git = `git -C ${quote(worktree.sourcePath)}`;
+  return `${git} worktree remove ${quote(worktree.path)} && ${git} branch -d ${quote(worktree.branch)}`;
+}
+
 /** Read one heading's section, or a byte window when no heading matches. */
 export async function readSection(
   path: string,
   options: { section?: string; maxBytes?: number } = {},
 ): Promise<string> {
   const body = await readFile(path, "utf8");
-  const limit = options.maxBytes ?? 8_000;
+  const limit = options.maxBytes ?? DEFAULT_RESULT_BYTES;
 
   if (!options.section) {
     return body.length <= limit ? body : `${body.slice(0, limit)}\n\n... ${body.length - limit} more bytes`;

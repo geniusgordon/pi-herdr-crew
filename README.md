@@ -156,7 +156,7 @@ reviewed revisions. Do not infer acceptance from a completion notification.
 | External execution owner | One parent resolves contracts, verifies the work and obtains independent review before commit. |
 | Required gstack reference absent | The gstack owner stops before any product edit. Confirm unchanged files. Standalone execution still works without that reference. |
 | Budget exhausted during a unit | Preserve changes and evidence. Report pending acceptance. No commit or next unit. |
-| Correction authorized | A fresh worker receives the verified prior changes. A new reviewer checks the corrected revision. |
+| Correction authorized | The parent applies an exact fix, or a fresh worker receives the verified prior changes. A new reviewer checks the corrected revision. |
 | Index or worktree changes after review | Acceptance stops until affected checks and review cover the new state. |
 
 ## The `crew` tool
@@ -172,7 +172,7 @@ One tool, twelve actions.
 | `adopt` | Transfer a live member to this Pi session after confirmation |
 | `ask` | Write a brief and dispatch a task to an open member |
 | `collect` | Return a settled result and close its pane; `retain=true` keeps it open |
-| `result` | List the result sections, or return one named section |
+| `result` | Return a small result in full, list the sections of a large one, or return one named section |
 | `status` | One line per member with live Herdr state |
 | `trace` | Show the member's tool calls and messages |
 | `keys` | Send logical keys such as `esc` or `ctrl+c` |
@@ -191,6 +191,22 @@ crew action=result  task_id="error-audit" section="No timeout"
 `open` and `ask` return after dispatch. A session-scoped supervisor watches the
 child transcript. It sends a small follow-up message when the task finishes,
 blocks, or loses its pane. The message wakes an idle main agent.
+
+Pass `deadline_seconds` on `open` or `ask` to bound the wait:
+
+```
+crew action=open member=review-api deadline_seconds=1500 task="Audit src/index.ts."
+```
+
+Crew checks the task after that time. If it is still unsettled, the main agent
+receives one reminder with the observed state. If Herdr cannot report the state,
+crew retries and reminds at the first check that ends 30 seconds or more after
+the deadline. The reminder does not stop the member, settle a batch slot, or replace the later completion message. A task that already settled sends
+only its completion. The deadline survives a parent reload. A blocked task already
+requested attention, so its reminder waits until the member works again.
+
+`result` without a section returns the full text up to `max_bytes` (default 12000).
+A larger result returns its section list instead.
 
 `collect` never waits. Call it after the completion notification. It prepares
 and validates the result, clears the pending task, and closes the pane by default.
@@ -346,7 +362,8 @@ crew action=collect member=review-api
 crew action=result  task_id="error-audit" section="No timeout"
 ```
 
-`open` accepts every `ask` field: `task`, `task_id`, `context`, and `inline`.
+`open` accepts every `ask` field: `task`, `task_id`, `context`, `inline`, and
+`deadline_seconds`.
 A `task` on `open` runs as the member's first task, so one call replaces `open`
 then `ask`. Use `ask` for a second or later task on that member.
 
@@ -424,12 +441,13 @@ The extension passes that value, so the member workspace lands beside its parent
 repository rather than at the end of the workspace list. A repository with no
 open workspace has no such id, so the extension falls back to `--cwd`.
 
-A worktree member runs in the worktree, so its `.pi/crew` directory lives there
-too, not in the source checkout.
-
-Default collection closes the pane but leaves the worktree, workspace, and
-branch intact. Remove that worktree explicitly through Herdr after the code is
-safe. Use `retain=true` if you need the member to commit or correct its work.
+Default collection closes the pane but leaves the worktree and branch intact.
+Herdr closes a workspace with its last pane, so Herdr can no longer remove that
+worktree by workspace ID. `collect` prints the exact `git worktree remove` and
+`git branch -d` command. Run it after the code is safe. A member opened by an
+older version has no recorded source path, so run both commands from its source
+repository yourself. Git refuses to remove a
+dirty worktree or an unmerged branch. Use `retain=true` if you need the member to commit or correct its work.
 
 Explicit `close` refuses a dirty worktree and keeps the member open, so
 uncommitted work survives. Pass `force=true` to discard it. Herdr removes the

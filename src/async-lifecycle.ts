@@ -78,8 +78,21 @@ export function notificationState(outcome: WatchOutcome): SettledState | undefin
   return outcome.state === "gone" ? "gone" : undefined;
 }
 
+export function isDeadlineDue(pending: Pending, now = Date.now()): boolean {
+  return pending.deadlineAt !== undefined && !pending.deadlineNotified && now >= pending.deadlineAt;
+}
+
+/** Time that a failing state query may delay a due reminder. */
+export const UNKNOWN_STATE_GRACE_MS = 30_000;
+
+/** A due reminder needs a real observation, unless the state stays unknown past the grace period. */
+export function shouldRemind(pending: Pending, outcome: WatchOutcome, now = Date.now()): boolean {
+  if (outcome.kind !== "pending" || pending.notifiedState === "blocked" || !isDeadlineDue(pending, now)) return false;
+  return isLiveObservation(outcome) || now >= pending.deadlineAt! + UNKNOWN_STATE_GRACE_MS;
+}
+
 export function shouldCheckState(pending: Pending, tick: number): boolean {
-  return pending.notifiedState === "blocked" || pending.settledAt !== undefined || tick % 5 === 0;
+  return pending.notifiedState === "blocked" || pending.settledAt !== undefined || isDeadlineDue(pending) || tick % 5 === 0;
 }
 
 export function isLiveObservation(outcome: WatchOutcome): boolean {

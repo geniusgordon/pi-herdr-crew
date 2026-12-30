@@ -5,12 +5,14 @@ import {
   assertCanDispatch,
   classifyTaskCompletion,
   finalizeCollectedTask,
+  isDeadlineDue,
   isLiveObservation,
   isSamePending,
   notificationState,
   releaseWatcher,
   rollbackDispatch,
   shouldCheckState,
+  shouldRemind,
 } from "./async-lifecycle.ts";
 import type { Member, Pending } from "./registry.ts";
 
@@ -140,6 +142,26 @@ test("checks state each second during blocked and inline-settle episodes", () =>
   assert.equal(shouldCheckState({ ...pending, settledAt: 100 }, 1), true);
   assert.equal(shouldCheckState(pending, 1), false);
   assert.equal(shouldCheckState(pending, 5), true);
+});
+
+test("reports a deadline once and only after it passes", () => {
+  const timed = { ...pending, deadlineAt: 1_000 };
+  assert.equal(isDeadlineDue(pending, 5_000), false);
+  assert.equal(isDeadlineDue(timed, 999), false);
+  assert.equal(isDeadlineDue(timed, 1_000), true);
+  assert.equal(isDeadlineDue({ ...timed, deadlineNotified: true }, 5_000), false);
+});
+
+test("reminds on a real observation and tolerates a short state query failure", () => {
+  const timed = { ...pending, deadlineAt: 1_000 };
+  const working = { kind: "pending", state: "working" } as const;
+  const unknown = { kind: "pending", state: "unknown" } as const;
+  assert.equal(shouldRemind(timed, working, 999), false);
+  assert.equal(shouldRemind(timed, working, 1_000), true);
+  assert.equal(shouldRemind(timed, { kind: "done" }, 1_000), false);
+  assert.equal(shouldRemind(timed, unknown, 1_000), false);
+  assert.equal(shouldRemind(timed, unknown, 31_000), true);
+  assert.equal(shouldRemind({ ...timed, notifiedState: "blocked" }, unknown, 31_000), false);
 });
 
 test("identifies a live state after a blocked episode", () => {

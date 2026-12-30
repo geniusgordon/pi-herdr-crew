@@ -35,6 +35,8 @@ async function harness(startup?: { provider: string; id: string; unknown?: boole
   let closeGate: Promise<void> | undefined;
   let paneCount = 1;
   let getFailure = false;
+  let sendHook: (() => void) | undefined;
+  let promptHook: (() => Promise<void>) | undefined;
   let getHook: (() => Promise<void>) | undefined;
   const oldEnv = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, HERDR_WORKSPACE_ID: process.env.HERDR_WORKSPACE_ID };
   Object.assign(process.env, { HERDR_ENV: "1", HERDR_PANE_ID: "parent", HERDR_WORKSPACE_ID: "workspace" });
@@ -43,7 +45,7 @@ async function harness(startup?: { provider: string; id: string; unknown?: boole
   const pi: any = {
     on: (name: string, handler: Function) => handlers.set(name, handler),
     appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data: structuredClone(data) }),
-    sendMessage: (message: unknown, options: unknown) => messages.push({ message, options }),
+    sendMessage: (message: unknown, options: unknown) => { messages.push({ message, options }); sendHook?.(); },
     registerTool: (definition: unknown) => { tool = definition; },
     registerCommand: (_name: string, definition: any) => { commandHandler = definition.handler; },
     exec: async (_command: string, args: string[]) => {
@@ -97,6 +99,7 @@ async function harness(startup?: { provider: string; id: string; unknown?: boole
         agents.set(name, agent);
         result = { agent };
       } else if (command === "agent prompt") {
+        await promptHook?.();
         if (promptFailure) return { code: 1, stdout: JSON.stringify({ error: { code: promptFailure, message: "prompt failed" } }), stderr: "" };
         agents.get(args[2]!)!.agent_status = "working";
       } else if (command === "pane read") return { code: 0, stdout: "approval", stderr: "" };
@@ -126,6 +129,8 @@ async function harness(startup?: { provider: string; id: string; unknown?: boole
     failClose: () => { closeFailure = true; },
     pauseClose: (gate: Promise<void>) => { closeGate = gate; },
     splitTab: () => { paneCount = 2; },
+    onPrompt: (hook: () => Promise<void>) => { promptHook = hook; },
+    onSend: (hook: () => void) => { sendHook = hook; },
     failNextGet: () => { getFailure = true; },
     onNextGet: (hook: () => Promise<void>) => { getHook = hook; },
     pauseStartup: (gate: Promise<void>) => { startupGate = gate; },
@@ -562,5 +567,200 @@ test("tree navigation never turns abandoned batch children into individual notif
     await h.finish("api");
     await h.call({ action: "status" });
     assert.equal(h.messages.length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test("deadline wakes the parent once, survives reload, and keeps later completion", async () => {
+  const h = await harness();
+  const events = (state: string) => h.messages.filter((item) => item.message.details?.state === state);
+  try {
+    await h.call({ action: "open", member: "api", task: "audit", deadline_seconds: 1.5 });
+    await h.handlers.get("session_shutdown")!({}, h.ctx);
+    await h.handlers.get("session_start")!({}, h.ctx);
+    assert.equal(h.messages.length, 0);
+    await waitFor(() => events("deadline").length === 1);
+    assert.match(events("deadline")[0].message.content, /Observed state: working/);
+    await h.handlers.get("session_shutdown")!({}, h.ctx);
+    await h.handlers.get("session_start")!({}, h.ctx);
+    await h.finish("api");
+    await waitFor(() => events("done").length === 1);
+    assert.equal(h.messages.length, 2);
+  } finally { await h.cleanup(); }
+});
+
+test("a task that settles or is collected before its deadline sends no reminder", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit", deadline_seconds: 1 });
+    await h.finish("api");
+    await h.call({ action: "collect", member: "api", retain: true });
+    await h.call({ action: "ask", member: "api", task: "again" });
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal(h.messages.length, 0);
+  } finally { await h.cleanup(); }
+});
+
+test("a grouped deadline reminds without settling the batch", async () => {
+  const h = await harness();
+  try {
+    const { batchId } = (await h.call({ action: "batch", expected_members: ["api"] })).details;
+    await h.call({ action: "open", member: "api", batch_id: batchId, task: "audit", deadline_seconds: 0.5 });
+    await waitFor(() => h.messages.length === 1);
+    assert.equal(h.messages[0].message.details.state, "deadline");
+    assert.equal((await h.call({ action: "status", batch_id: batchId })).details.batch.slots.api.state, "running");
+    await h.finish("api");
+    await waitFor(() => h.messages.length === 2);
+    assert.equal(h.messages[1].message.details.allDone, true);
+  } finally { await h.cleanup(); }
+});
+
+test("deadline input is rejected before a pane opens", async () => {
+  const h = await harness();
+  try {
+    for (const deadline_seconds of [0, -1, Infinity, NaN]) {
+      await assert.rejects(h.call({ action: "open", member: "api", task: "audit", deadline_seconds }), /positive number/);
+    }
+    await assert.rejects(h.call({ action: "open", member: "api", deadline_seconds: 5 }), /with a task accepts/);
+    await assert.rejects(h.call({ action: "collect", member: "api", deadline_seconds: 5 }), /with a task accepts/);
+    assert.ok(!h.commands.some((args) => args[1] === "create"));
+  } finally { await h.cleanup(); }
+});
+
+test("result returns a small result whole and lists sections of a large one", async () => {
+  const h = await harness();
+  try {
+    const opened = await h.call({ action: "open", member: "api", task_id: "audit", task: "audit" });
+    const path = join(h.ctx.cwd, ".pi/crew/audit/result.md");
+    assert.ok(opened.content[0].text.includes(`It writes ${path}.`));
+    await h.finish("api");
+    const collected = await h.call({ action: "collect", member: "api" });
+    assert.ok(collected.content[0].text.includes(`Result: ${path} (`));
+    assert.equal((await h.call({ action: "result", task_id: "audit" })).content[0].text, "# Result\napi verified\n");
+    const limited = (await h.call({ action: "result", task_id: "audit", max_bytes: 5 })).content[0].text;
+    assert.match(limited, /Sections:/);
+    assert.doesNotMatch(limited, /api verified/);
+  } finally { await h.cleanup(); }
+});
+
+test("collect prints the cleanup command for a preserved worktree", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "work", worktree: true, task: "edit" });
+    await h.finish("work");
+    const text = (await h.call({ action: "collect", member: "work" })).content[0].text;
+    assert.ok(text.includes(`git -C '${h.ctx.cwd}' worktree remove '${join(h.ctx.cwd, "dirty-tree")}' && git -C '${h.ctx.cwd}' branch -d 'crew/work'`));
+  } finally { await h.cleanup(); }
+});
+
+test("a reload between the send and the ownership write does not repeat the reminder", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit", deadline_seconds: 0.5 });
+    let reload: Promise<unknown> | undefined;
+    h.onSend(() => { reload ??= Promise.resolve().then(() => h.handlers.get("session_start")!({}, h.ctx)); });
+    await waitFor(() => h.messages.length === 1);
+    await reload;
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal(h.messages.length, 1);
+  } finally { await h.cleanup(); }
+});
+
+test("a blocked task gets its deadline reminder only after it is live again", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit", deadline_seconds: 2 });
+    h.agents.get("api")!.agent_status = "blocked";
+    await waitFor(() => h.messages.length === 1);
+    assert.equal(h.messages[0].message.details.state, "blocked");
+    // Keep the state query failing across the deadline.
+    const failing = setInterval(() => h.failNextGet(), 5);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    clearInterval(failing);
+    assert.equal(h.messages.length, 1);
+    h.agents.get("api")!.agent_status = "working";
+    await waitFor(() => h.messages.length === 2);
+    assert.equal(h.messages[1].message.details.state, "deadline");
+  } finally { await h.cleanup(); }
+});
+
+test("a pane refresh during a reminder keeps the sent marker", async () => {
+  const h = await harness();
+  let resume!: () => void;
+  try {
+    await h.call({ action: "open", member: "api", task: "audit", deadline_seconds: 1 });
+    // Let the first watcher query pass, so the hook holds the trace lookup.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    h.onNextGet(() => new Promise<void>((resolve) => { resume = resolve; }));
+    const trace = h.call({ action: "trace", member: "api" });
+    await waitFor(() => h.messages.length === 1);
+    h.agents.get("api")!.pane_id = "pane-moved";
+    resume();
+    await trace;
+    const member = h.entries.filter((entry) => entry.customType === "herdr-crew").at(-1).data;
+    assert.equal(member.paneId, "pane-moved");
+    assert.equal(member.pending.deadlineNotified, true);
+  } finally { resume?.(); await h.cleanup(); }
+});
+
+test("a failed ownership write after the send is repaired without a second reminder", async () => {
+  const h = await harness();
+  try {
+    await h.call({ action: "open", member: "api", task: "audit", deadline_seconds: 0.5 });
+    const append = h.entries.push.bind(h.entries);
+    let failed = false;
+    h.entries.push = (...items: any[]) => {
+      const length = append(...items);
+      if (!failed && items[0].data?.pending?.deadlineNotified) { failed = true; throw new Error("injected write failure"); }
+      return length;
+    };
+    await waitFor(() => failed);
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal(h.messages.length, 1);
+    assert.equal(((await h.ownership.get("api"))!.member as any).pending.deadlineNotified, true);
+  } finally { await h.cleanup(); }
+});
+
+test("batch cancellation and a pane refresh keep a reminder that is sent while their writes wait", async () => {
+  const h = await harness();
+  let release!: () => void;
+  try {
+    const { batchId } = (await h.call({ action: "batch", expected_members: ["api", "tests"] })).details;
+    await h.call({ action: "open", member: "api", batch_id: batchId, task: "audit" });
+    await h.call({ action: "open", member: "tests", batch_id: batchId, task: "audit", deadline_seconds: 1 });
+    // Hold the first member's record, so cancellation waits across the second deadline.
+    const record = (await h.ownership.get("api"))!;
+    const held = h.ownership.runIfCurrent(record, () => new Promise<void>((resolve) => { release = resolve; }));
+    await waitFor(() => !!release);
+    const cancelled = h.call({ action: "batch_cancel", batch_id: batchId });
+    h.agents.get("tests")!.pane_id = "pane-moved";
+    const trace = h.call({ action: "trace", member: "tests" });
+    await waitFor(() => h.messages.length === 1);
+    release();
+    await Promise.all([held, cancelled, trace]);
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal(h.messages.length, 1);
+    const saved = (await h.ownership.get("tests"))!.member as any;
+    assert.equal(saved.paneId, "pane-moved");
+    assert.equal(saved.pending.deadlineNotified, true);
+    assert.equal(saved.pending.batchId, undefined);
+    await h.finish("tests");
+    await waitFor(() => h.messages.length === 2);
+    assert.equal(h.messages[1].message.details.state, "done");
+  } finally { release?.(); await h.cleanup(); }
+});
+
+test("a dispatch rollback that cannot reach the ownership record is reported", async () => {
+  const h = await harness();
+  try {
+    h.failPrompt("agent_blocked");
+    // Replace the record with a directory, so the rollback write fails.
+    h.onPrompt(async () => {
+      const record = join(h.ctx.cwd, "ownership", "api.json");
+      await rm(record);
+      await mkdir(record);
+    });
+    await assert.rejects(h.call({ action: "open", member: "api", task: "audit" }), /EISDIR/);
+    const member = h.entries.filter((entry) => entry.customType === "herdr-crew").at(-1).data;
+    assert.equal(member.pending, undefined);
   } finally { await h.cleanup(); }
 });

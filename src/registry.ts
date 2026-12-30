@@ -32,6 +32,8 @@ export type Member = {
     workspaceId: string;
     /** Workspace holding the main checkout, so the member groups under its repository. */
     sourceWorkspaceId?: string;
+    /** Repository directory that created the worktree. Git cleanup runs from here. */
+    sourcePath?: string;
   };
   openedAt: string;
   closed?: boolean;
@@ -64,6 +66,10 @@ export type Pending = {
   /** Absolute result path, or undefined for an inline task. */
   result?: string;
   sentAt: number;
+  /** Absolute time after which the parent receives one reminder for an unsettled task. */
+  deadlineAt?: number;
+  /** Set when the deadline reminder was sent. */
+  deadlineNotified?: boolean;
   /** Start time for an inline task's current settled-state stability window. */
   settledAt?: number;
   /** The latest state sent to the parent. This suppresses duplicate notifications. */

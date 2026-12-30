@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { markdownPreview, readDisplayMarkdown, readMarkdownDisplay, renderBrief, reserveTurn, writeIgnore } from "./protocol.ts";
+import { markdownPreview, readDisplayMarkdown, readMarkdownDisplay, renderBrief, reserveTurn, worktreeCleanup, writeIgnore } from "./protocol.ts";
 
 const base = {
   member: "reviewer",
@@ -41,6 +41,13 @@ test("updates the legacy crew ignore file", async () => {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("quotes the worktree cleanup command", () => {
+  assert.equal(
+    worktreeCleanup({ path: "/tmp/it's here", branch: "crew/a", sourcePath: "/repo" }),
+    `git -C '/repo' worktree remove '/tmp/it'\\''s here' && git -C '/repo' branch -d 'crew/a'`,
+  );
 });
 
 test("rejects the reserved roles task id", async () => {
